@@ -106,13 +106,7 @@ function ActivityInner() {
 
   const shots = useQuery({
     queryKey: ["screenshots", deviceId, dayKey],
-    queryFn: () =>
-      apiFetch<Shot[]>(
-        `/screenshots?limit=10000&include_mock=false` +
-          `&from_ts=${encodeURIComponent(dayRange.fromIso)}` +
-          `&to_ts=${encodeURIComponent(dayRange.toIso)}` +
-          (deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : ""),
-      ),
+    queryFn: () => fetchAllDayScreenshots(dayRange, deviceId),
     refetchInterval: mode === "screenshot" ? 20_000 : false,
     staleTime: 10_000,
   });
@@ -1131,4 +1125,47 @@ function localDayBounds(dayKey: string): { fromIso: string; toIso: string } {
   const from = new Date(y, m - 1, d, 0, 0, 0, 0);
   const to = new Date(y, m - 1, d, 23, 59, 59, 999);
   return { fromIso: from.toISOString(), toIso: to.toISOString() };
+}
+
+const SCREENSHOT_PAGE_SIZE = 10000;
+const SCREENSHOT_MAX_PAGES = 24;
+
+/**
+ * Walk newest→oldest pages for the selected day until a short page.
+ * A single limit=10000 call only returns the evening of a busy day.
+ */
+async function fetchAllDayScreenshots(
+  dayRange: { fromIso: string; toIso: string },
+  deviceId: string,
+): Promise<Shot[]> {
+  const merged: Shot[] = [];
+  const seen = new Set<string>();
+  let toIso = dayRange.toIso;
+
+  for (let page = 0; page < SCREENSHOT_MAX_PAGES; page++) {
+    const batch = await apiFetch<Shot[]>(
+      `/screenshots?limit=${SCREENSHOT_PAGE_SIZE}&include_mock=false` +
+        `&from_ts=${encodeURIComponent(dayRange.fromIso)}` +
+        `&to_ts=${encodeURIComponent(toIso)}` +
+        (deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : ""),
+    );
+    if (!batch.length) break;
+
+    // API returns ascending within the page; page is the newest N in range.
+    for (const shot of batch) {
+      if (seen.has(shot.id)) continue;
+      seen.add(shot.id);
+      merged.push(shot);
+    }
+
+    if (batch.length < SCREENSHOT_PAGE_SIZE) break;
+
+    const oldestMs = new Date(batch[0].captured_at).getTime() - 1;
+    if (!Number.isFinite(oldestMs)) break;
+    toIso = new Date(oldestMs).toISOString();
+    if (new Date(toIso).getTime() < new Date(dayRange.fromIso).getTime()) break;
+  }
+
+  merged.sort((a, b) => (a.captured_at < b.captured_at ? -1 : 1));
+  return merged;
 }

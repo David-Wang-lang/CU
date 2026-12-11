@@ -261,12 +261,13 @@ async def list_screenshots(
     admin: AdminContext = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[ScreenshotOut]:
-    # Newest first so Activity stays useful when the limit truncates older history.
+    # Newest first so Activity stays useful when a page truncates older history.
+    # Cap is high enough for multi-hour days; clients page with to_ts for full days.
     stmt = (
         select(ScreenshotRecord)
         .where(ScreenshotRecord.organization_id == admin.organization_id)
         .order_by(ScreenshotRecord.captured_at.desc())
-        .limit(min(max(limit, 1), 10000))
+        .limit(min(max(limit, 1), 50000))
     )
     if device_id:
         stmt = stmt.where(ScreenshotRecord.device_id == device_id)
