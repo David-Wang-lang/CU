@@ -70,6 +70,9 @@ echo "==> Dashboard build"
 cd "$DEST"
 pnpm install --frozen-lockfile=false
 export NEXT_PUBLIC_API_URL="${NEXT_PUBLIC_API_URL:-http://127.0.0.1:4000/api/v1}"
+export NEXT_PUBLIC_APP_VERSION="${REV}"
+export NEXT_PUBLIC_BUILD_TIME="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+echo "    dashboard version=${NEXT_PUBLIC_APP_VERSION} built=${NEXT_PUBLIC_BUILD_TIME}"
 pnpm --filter @cu/dashboard build
 
 # Flatten Next standalone into apps/dashboard for PM2 cwd

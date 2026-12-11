@@ -12,6 +12,11 @@ import {
 import Link from "next/link";
 import { usePathname } from "next/navigation";
 
+import {
+  APP_VERSION,
+  BUILD_TIME,
+  formatBuildStamp,
+} from "@/lib/build-info";
 import { cn } from "@/lib/utils";
 import { useUiStore } from "@/stores/ui-store";
 
@@ -28,6 +33,7 @@ const nav = [
 export function Sidebar() {
   const pathname = usePathname();
   const collapsed = useUiStore((s) => s.sidebarCollapsed);
+  const builtLabel = formatBuildStamp(BUILD_TIME);
 
   return (
     <aside
@@ -68,6 +74,26 @@ export function Sidebar() {
           );
         })}
       </nav>
+      <div
+        className={cn(
+          "border-t border-border px-3 py-2 text-[10px] leading-tight text-muted",
+          collapsed && "px-1 text-center",
+        )}
+        title={
+          builtLabel
+            ? `Build ${APP_VERSION} · ${builtLabel}`
+            : `Build ${APP_VERSION}`
+        }
+      >
+        {collapsed ? (
+          <span className="block truncate font-mono">{APP_VERSION.slice(0, 7)}</span>
+        ) : (
+          <>
+            <div className="font-mono">v{APP_VERSION}</div>
+            {builtLabel ? <div className="mt-0.5">{builtLabel}</div> : null}
+          </>
+        )}
+      </div>
     </aside>
   );
 }
