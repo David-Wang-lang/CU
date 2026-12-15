@@ -3,7 +3,7 @@
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { Bookmark, BookmarkCheck, Download } from "lucide-react";
+import { Bookmark, BookmarkCheck, Download, Loader2 } from "lucide-react";
 
 import { AppShell } from "@/components/layout/app-shell";
 import { apiFetch, getAccessToken, getApiBase } from "@/lib/api";
@@ -506,8 +506,12 @@ function ActivityInner() {
                 onClick={() => runZipDownload("day", dayFrames, "day")}
                 className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-foreground hover:border-accent disabled:opacity-50"
               >
-                <Download className="h-3 w-3" />
-                Download day
+                {dlBusy === "day" ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : (
+                  <Download className="h-3 w-3" />
+                )}
+                {dlBusy === "day" ? "Downloading…" : "Download day"}
               </button>
               <button
                 type="button"
@@ -519,28 +523,27 @@ function ActivityInner() {
                 className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-foreground hover:border-accent disabled:opacity-50"
                 title="Keep permanently — skipped by retention cleanup until unsaved"
               >
-                {dayFrames.every((s) => s.is_saved) ? (
+                {saveBusy === "day" ? (
+                  <Loader2 className="h-3 w-3 animate-spin" />
+                ) : dayFrames.every((s) => s.is_saved) ? (
                   <BookmarkCheck className="h-3 w-3" />
                 ) : (
                   <Bookmark className="h-3 w-3" />
                 )}
-                {dayFrames.every((s) => s.is_saved) ? "Unsave day" : "Save day"}
+                {saveBusy === "day"
+                  ? "Saving…"
+                  : dayFrames.every((s) => s.is_saved)
+                    ? "Unsave day"
+                    : "Save day"}
               </button>
             </>
           ) : null}
-          {dlBusy ? (
-            <span className="inline-flex items-center gap-2 text-xs text-muted">
-              {dlProgress
-                ? `Downloading ${dlProgress.done}/${dlProgress.total}…`
-                : "Downloading…"}
-              <button
-                type="button"
-                className="underline hover:text-foreground"
-                onClick={cancelDownload}
-              >
-                Cancel
-              </button>
-            </span>
+          {dlBusy || saveBusy ? (
+            <ActionBusyBar
+              mode={dlBusy ? "download" : "save"}
+              progress={dlBusy ? dlProgress : null}
+              onCancel={dlBusy ? cancelDownload : undefined}
+            />
           ) : null}
         </div>
 
@@ -560,7 +563,9 @@ function ActivityInner() {
                   : null
               }
               dlBusy={dlBusy}
+              dlProgress={dlProgress}
               saveBusy={saveBusy}
+              onCancelDownload={cancelDownload}
               onOpenBucket={(key) => setParams({ bucket: key })}
               onCloseBucket={() => setParams({ bucket: "" })}
               onSelectFrame={setFilmIndex}
@@ -772,6 +777,55 @@ function ModeTab({
   );
 }
 
+function ActionBusyBar({
+  mode,
+  progress,
+  onCancel,
+}: {
+  mode: "download" | "save";
+  progress: DownloadProgress | null;
+  onCancel?: () => void;
+}) {
+  const pct =
+    progress && progress.total > 0
+      ? Math.min(100, Math.round((progress.done / progress.total) * 100))
+      : null;
+  return (
+    <div className="inline-flex min-w-[11rem] max-w-xs flex-col gap-1 rounded-md border border-border bg-muted-bg px-2.5 py-1.5 shadow-sm">
+      <div className="flex items-center gap-2 text-xs text-foreground">
+        <Loader2 className="h-3.5 w-3.5 shrink-0 animate-spin text-accent" />
+        <span className="truncate font-medium">
+          {mode === "download"
+            ? progress
+              ? `Downloading ${progress.done}/${progress.total}`
+              : "Downloading…"
+            : "Saving…"}
+          {pct != null ? ` · ${pct}%` : ""}
+        </span>
+        {onCancel ? (
+          <button
+            type="button"
+            className="ml-auto shrink-0 text-muted underline hover:text-foreground"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+        ) : null}
+      </div>
+      <div className="h-1.5 overflow-hidden rounded-full bg-border">
+        {pct != null ? (
+          <div
+            className="h-full rounded-full bg-accent transition-[width] duration-200 ease-out"
+            style={{ width: `${pct}%` }}
+          />
+        ) : (
+          <div className="h-full w-2/5 animate-pulse rounded-full bg-accent/80" />
+        )}
+      </div>
+    </div>
+  );
+}
+
 function ScreenshotMode({
   groups,
   hourSections,
@@ -782,7 +836,9 @@ function ScreenshotMode({
   loading,
   error,
   dlBusy,
+  dlProgress,
   saveBusy,
+  onCancelDownload,
   onOpenBucket,
   onCloseBucket,
   onSelectFrame,
@@ -802,7 +858,9 @@ function ScreenshotMode({
   loading: boolean;
   error: string | null;
   dlBusy: string | null;
+  dlProgress: DownloadProgress | null;
   saveBusy: string | null;
+  onCancelDownload: () => void;
   onOpenBucket: (key: string) => void;
   onCloseBucket: () => void;
   onSelectFrame: (index: number) => void;
@@ -813,6 +871,13 @@ function ScreenshotMode({
   onSaveBatch: (saved: boolean) => void;
   onSaveHour: (section: HourSection, saved: boolean) => void;
 }) {
+  const batchKey = openBucket ? `batch:${openBucket}` : "";
+  const frameDlKey = selectedShot ? `frame:${selectedShot.id}` : "";
+  const frameSaveKey = selectedShot ? `frame:${selectedShot.id}` : "";
+  const frameDownloading = !!selectedShot && dlBusy === frameDlKey;
+  const frameSaving = !!selectedShot && saveBusy === frameSaveKey;
+  const batchDownloading = !!batchKey && dlBusy === batchKey;
+  const batchSaving = !!batchKey && saveBusy === batchKey;
   useEffect(() => {
     if (!openBucket || frames.length === 0) return;
     const onKey = (e: KeyboardEvent) => {
@@ -871,14 +936,25 @@ function ScreenshotMode({
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
+            {dlBusy || saveBusy ? (
+              <ActionBusyBar
+                mode={dlBusy ? "download" : "save"}
+                progress={dlBusy ? dlProgress : null}
+                onCancel={dlBusy ? onCancelDownload : undefined}
+              />
+            ) : null}
             <button
               type="button"
               disabled={!selectedShot || !!dlBusy}
               onClick={() => onDownloadFrame(selectedShot)}
               className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50"
             >
-              <Download className="h-3.5 w-3.5" />
-              Download
+              {frameDownloading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {frameDownloading ? "Downloading…" : "Download"}
             </button>
             <button
               type="button"
@@ -889,12 +965,18 @@ function ScreenshotMode({
               className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50"
               title="Keep on server permanently (not deleted by retention)"
             >
-              {selectedShot?.is_saved ? (
+              {frameSaving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : selectedShot?.is_saved ? (
                 <BookmarkCheck className="h-3.5 w-3.5" />
               ) : (
                 <Bookmark className="h-3.5 w-3.5" />
               )}
-              {selectedShot?.is_saved ? "Unsave" : "Save"}
+              {frameSaving
+                ? "Saving…"
+                : selectedShot?.is_saved
+                  ? "Unsave"
+                  : "Save"}
             </button>
             <button
               type="button"
@@ -902,8 +984,12 @@ function ScreenshotMode({
               onClick={onDownloadBatch}
               className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50"
             >
-              <Download className="h-3.5 w-3.5" />
-              Download batch ZIP
+              {batchDownloading ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : (
+                <Download className="h-3.5 w-3.5" />
+              )}
+              {batchDownloading ? "Downloading…" : "Download batch ZIP"}
             </button>
             <button
               type="button"
@@ -914,12 +1000,18 @@ function ScreenshotMode({
               className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50"
               title="Keep batch permanently until unsaved"
             >
-              {frames.every((s) => s.is_saved) ? (
+              {batchSaving ? (
+                <Loader2 className="h-3.5 w-3.5 animate-spin" />
+              ) : frames.every((s) => s.is_saved) ? (
                 <BookmarkCheck className="h-3.5 w-3.5" />
               ) : (
                 <Bookmark className="h-3.5 w-3.5" />
               )}
-              {frames.every((s) => s.is_saved) ? "Unsave batch" : "Save batch"}
+              {batchSaving
+                ? "Saving…"
+                : frames.every((s) => s.is_saved)
+                  ? "Unsave batch"
+                  : "Save batch"}
             </button>
             <button
               type="button"
@@ -951,6 +1043,18 @@ function ScreenshotMode({
                 eager
               />
               <MouseOverlay shot={selectedShot} />
+              {frameDownloading || frameSaving || batchDownloading || batchSaving ? (
+                <div className="pointer-events-none absolute inset-0 flex items-center justify-center bg-black/45">
+                  <div className="flex items-center gap-2 rounded-full bg-black/70 px-4 py-2 text-sm text-white shadow-lg">
+                    <Loader2 className="h-4 w-4 animate-spin text-teal-300" />
+                    {frameSaving || batchSaving
+                      ? "Saving…"
+                      : batchDownloading && dlProgress
+                        ? `Downloading ${dlProgress.done}/${dlProgress.total}`
+                        : "Downloading…"}
+                  </div>
+                </div>
+              ) : null}
             </div>
           ) : (
             <p className="text-sm text-slate-400">No frames in this batch.</p>
@@ -1009,7 +1113,11 @@ function ScreenshotMode({
                     }}
                     className="absolute right-0.5 top-0.5 rounded bg-black/60 p-0.5 text-white hover:bg-black/80 disabled:opacity-40"
                   >
-                    <Download className="h-3 w-3" />
+                    {dlBusy === `frame:${shot.id}` ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Download className="h-3 w-3" />
+                    )}
                   </button>
                 </div>
               );
@@ -1043,8 +1151,14 @@ function ScreenshotMode({
                     onClick={() => onDownloadHour(section)}
                     className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:border-accent disabled:opacity-50"
                   >
-                    <Download className="h-3 w-3" />
-                    Download hour
+                    {dlBusy === `hour:${section.key}` ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : (
+                      <Download className="h-3 w-3" />
+                    )}
+                    {dlBusy === `hour:${section.key}`
+                      ? "Downloading…"
+                      : "Download hour"}
                   </button>
                   <button
                     type="button"
@@ -1059,18 +1173,22 @@ function ScreenshotMode({
                     className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:border-accent disabled:opacity-50"
                     title="Keep hour permanently until unsaved"
                   >
-                    {section.groups
-                      .flatMap((g) => g.shots)
-                      .every((s) => s.is_saved) ? (
+                    {saveBusy === `hour:${section.key}` ? (
+                      <Loader2 className="h-3 w-3 animate-spin" />
+                    ) : section.groups
+                        .flatMap((g) => g.shots)
+                        .every((s) => s.is_saved) ? (
                       <BookmarkCheck className="h-3 w-3" />
                     ) : (
                       <Bookmark className="h-3 w-3" />
                     )}
-                    {section.groups
-                      .flatMap((g) => g.shots)
-                      .every((s) => s.is_saved)
-                      ? "Unsave hour"
-                      : "Save hour"}
+                    {saveBusy === `hour:${section.key}`
+                      ? "Saving…"
+                      : section.groups
+                            .flatMap((g) => g.shots)
+                            .every((s) => s.is_saved)
+                        ? "Unsave hour"
+                        : "Save hour"}
                   </button>
                 </div>
               </div>
