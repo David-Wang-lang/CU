@@ -196,9 +196,13 @@ async function buildStoreZip(
   ]);
 
   const bytes = concatBytes([...localParts, centralDir, end]);
-  // Pass Uint8Array directly — `.buffer.slice(...)` is typed as ArrayBuffer | SharedArrayBuffer,
-  // which is not assignable to BlobPart under current DOM lib typings.
-  return new Blob([bytes], {
+  // ArrayBuffer.prototype.slice always returns ArrayBuffer at runtime; cast for DOM BlobPart typings
+  // that currently treat buffer views as ArrayBuffer | SharedArrayBuffer.
+  const zipBuffer = bytes.buffer.slice(
+    bytes.byteOffset,
+    bytes.byteOffset + bytes.byteLength,
+  ) as ArrayBuffer;
+  return new Blob([zipBuffer], {
     type: "application/zip",
   });
 }
