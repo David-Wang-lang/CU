@@ -37,6 +37,16 @@ class ScreenshotSaveBatchOut(BaseModel):
     saved: bool
 
 
+class ScreenshotSaveFilterIn(BaseModel):
+    """Save/unsave by time range (+ optional device) — fast path for day/hour."""
+
+    saved: bool = True
+    from_ts: datetime | None = None
+    to_ts: datetime | None = None
+    device_id: str | None = None
+    include_mock: bool = False
+
+
 class ScreenshotExportIn(BaseModel):
     """Export selected screenshots as a streaming ZIP (server-side)."""
 

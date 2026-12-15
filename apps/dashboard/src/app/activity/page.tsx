@@ -6,6 +6,7 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bookmark, BookmarkCheck, Download, Loader2 } from "lucide-react";
 
 import { AppShell } from "@/components/layout/app-shell";
+import { useToast } from "@/components/toast";
 import { apiFetch, getAccessToken, getApiBase } from "@/lib/api";
 import {
   downloadShotsZip,
@@ -94,6 +95,7 @@ function ActivityInner() {
   const [saveBusy, setSaveBusy] = useState<string | null>(null);
   const dlAbortRef = useRef<AbortController | null>(null);
   const qc = useQueryClient();
+  const toast = useToast();
 
   function setParams(updates: Record<string, string>) {
     const next = new URLSearchParams(params.toString());
@@ -268,11 +270,12 @@ function ActivityInner() {
         signal: ac.signal,
         onProgress: setDlProgress,
       });
+      toast.success(
+        `Downloaded ${shots.length.toLocaleString()} frame${shots.length === 1 ? "" : "s"}`,
+      );
     } catch (e) {
       if ((e as DOMException)?.name !== "AbortError") {
-        window.alert(
-          e instanceof Error ? e.message : "Download failed.",
-        );
+        toast.error(e instanceof Error ? e.message : "Download failed.");
       }
     } finally {
       if (dlAbortRef.current === ac) dlAbortRef.current = null;
@@ -298,11 +301,10 @@ function ActivityInner() {
         },
         ac.signal,
       );
+      toast.success("Frame downloaded");
     } catch (e) {
       if ((e as DOMException)?.name !== "AbortError") {
-        window.alert(
-          e instanceof Error ? e.message : "Download failed.",
-        );
+        toast.error(e instanceof Error ? e.message : "Download failed.");
       }
     } finally {
       if (dlAbortRef.current === ac) dlAbortRef.current = null;
@@ -317,11 +319,72 @@ function ActivityInner() {
     setDlProgress(null);
   }
 
-  async function runSaveShots(key: string, shots: Shot[], saved: boolean) {
-    if (!shots.length || saveBusy) return;
+  async function runSaveFilter(
+    key: string,
+    saved: boolean,
+    range: { fromIso: string; toIso: string },
+    opts?: { deviceId?: string; label?: string },
+  ) {
+    if (saveBusy) return;
     setSaveBusy(key);
     try {
-      await apiFetch<{ updated: number; saved: boolean }>(
+      const result = await apiFetch<{ updated: number; saved: boolean }>(
+        "/screenshots/save-filter",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            saved,
+            from_ts: range.fromIso,
+            to_ts: range.toIso,
+            device_id: opts?.deviceId || deviceId || null,
+            include_mock: false,
+          }),
+        },
+      );
+      await qc.invalidateQueries({ queryKey: ["screenshots"] });
+      const verb = saved ? "Saved" : "Unsaved";
+      const scope = opts?.label ? ` ${opts.label}` : "";
+      toast.success(
+        result.updated > 0
+          ? `${verb}${scope}: ${result.updated.toLocaleString()} frame${result.updated === 1 ? "" : "s"}`
+          : `No frames to ${saved ? "save" : "unsave"}${scope}`,
+      );
+    } catch (e) {
+      toast.error(e instanceof Error ? e.message : "Save failed.");
+    } finally {
+      setSaveBusy(null);
+    }
+  }
+
+  async function runSaveShots(key: string, shots: Shot[], saved: boolean) {
+    if (!shots.length || saveBusy) return;
+    // Large sets: filter by min/max capture time (one SQL UPDATE on server).
+    if (shots.length >= 40) {
+      const ordered = [...shots].sort((a, b) =>
+        a.captured_at < b.captured_at ? -1 : 1,
+      );
+      const onlyDevice = new Set(ordered.map((s) => s.device_id));
+      await runSaveFilter(
+        key,
+        saved,
+        {
+          fromIso: ordered[0].captured_at,
+          toIso: ordered[ordered.length - 1].captured_at,
+        },
+        {
+          deviceId:
+            onlyDevice.size === 1
+              ? [...onlyDevice][0]
+              : deviceId || undefined,
+          label: `(${shots.length.toLocaleString()} selected)`,
+        },
+      );
+      return;
+    }
+
+    setSaveBusy(key);
+    try {
+      const result = await apiFetch<{ updated: number; saved: boolean }>(
         "/screenshots/save-batch",
         {
           method: "POST",
@@ -332,8 +395,14 @@ function ActivityInner() {
         },
       );
       await qc.invalidateQueries({ queryKey: ["screenshots"] });
+      const verb = saved ? "Saved" : "Unsaved";
+      toast.success(
+        result.updated > 0
+          ? `${verb} ${result.updated.toLocaleString()} frame${result.updated === 1 ? "" : "s"}`
+          : `No frames to ${saved ? "save" : "unsave"}`,
+      );
     } catch (e) {
-      window.alert(e instanceof Error ? e.message : "Save failed.");
+      toast.error(e instanceof Error ? e.message : "Save failed.");
     } finally {
       setSaveBusy(null);
     }
@@ -348,8 +417,9 @@ function ActivityInner() {
         { method: saved ? "POST" : "DELETE" },
       );
       await qc.invalidateQueries({ queryKey: ["screenshots"] });
+      toast.success(saved ? "Frame saved" : "Frame unsaved");
     } catch (e) {
-      window.alert(e instanceof Error ? e.message : "Save failed.");
+      toast.error(e instanceof Error ? e.message : "Save failed.");
     } finally {
       setSaveBusy(null);
     }
@@ -520,7 +590,9 @@ function ActivityInner() {
                 disabled={!!saveBusy}
                 onClick={() => {
                   const allSaved = dayFrames.every((s) => s.is_saved);
-                  void runSaveShots("day", dayFrames, !allSaved);
+                  void runSaveFilter("day", !allSaved, dayRange, {
+                    label: "day",
+                  });
                 }}
                 className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-foreground hover:border-accent disabled:opacity-50"
                 title="Keep permanently — skipped by retention cleanup until unsaved"
@@ -605,8 +677,19 @@ function ActivityInner() {
                 );
               }}
               onSaveHour={(section, saved) => {
-                const list = section.groups.flatMap((g) => g.shots);
-                void runSaveShots(`hour:${section.key}`, list, saved);
+                const from = new Date(section.key);
+                if (Number.isNaN(from.getTime())) {
+                  const list = section.groups.flatMap((g) => g.shots);
+                  void runSaveShots(`hour:${section.key}`, list, saved);
+                  return;
+                }
+                const to = new Date(from.getTime() + 60 * 60 * 1000 - 1);
+                void runSaveFilter(
+                  `hour:${section.key}`,
+                  saved,
+                  { fromIso: from.toISOString(), toIso: to.toISOString() },
+                  { label: section.label },
+                );
               }}
             />
           ) : (

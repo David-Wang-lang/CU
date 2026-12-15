@@ -8,7 +8,7 @@ from uuid import UUID, uuid4
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
-from sqlalchemy import func, select
+from sqlalchemy import func, select, text, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.api.deps import AdminContext, DeviceContext, get_current_admin, get_current_device
@@ -24,6 +24,7 @@ from app.schemas.monitoring import (
     ScreenshotOut,
     ScreenshotSaveBatchIn,
     ScreenshotSaveBatchOut,
+    ScreenshotSaveFilterIn,
     ScreenshotUploadResponse,
     VideoRenderOut,
     VideoSegmentOut,
@@ -81,39 +82,166 @@ async def _set_shots_saved(
     shot_ids: list[UUID],
     saved: bool,
 ) -> int:
+    """Bulk save/unsave by id list (chunked — safe for large batches)."""
     if not shot_ids:
         return 0
-    rows = list(
-        (
-            await db.execute(
-                select(ScreenshotRecord).where(
-                    ScreenshotRecord.organization_id == organization_id,
-                    ScreenshotRecord.id.in_(shot_ids),
-                )
-            )
-        )
-        .scalars()
-        .all()
-    )
     now = datetime.now(UTC)
     retention = await get_retention_days(db, organization_id) if not saved else 0
     updated = 0
-    for row in rows:
+    chunk_size = 2000
+    is_sqlite = get_settings().database_url.startswith("sqlite")
+
+    for i in range(0, len(shot_ids), chunk_size):
+        chunk = shot_ids[i : i + chunk_size]
         if saved:
-            if row.is_saved:
-                continue
-            row.is_saved = True
-            row.saved_at = now
-            row.expires_at = None
-            updated += 1
+            result = await db.execute(
+                update(ScreenshotRecord)
+                .where(
+                    ScreenshotRecord.organization_id == organization_id,
+                    ScreenshotRecord.id.in_(chunk),
+                    ScreenshotRecord.is_saved.is_(False),
+                )
+                .values(is_saved=True, saved_at=now, expires_at=None)
+            )
+            updated += int(result.rowcount or 0)
+            continue
+
+        if is_sqlite:
+            result = await db.execute(
+                update(ScreenshotRecord)
+                .where(
+                    ScreenshotRecord.organization_id == organization_id,
+                    ScreenshotRecord.id.in_(chunk),
+                    ScreenshotRecord.is_saved.is_(True),
+                )
+                .values(is_saved=False, saved_at=None)
+            )
+            rows = (
+                await db.execute(
+                    select(ScreenshotRecord).where(
+                        ScreenshotRecord.organization_id == organization_id,
+                        ScreenshotRecord.id.in_(chunk),
+                    )
+                )
+            ).scalars().all()
+            for row in rows:
+                if row.is_saved:
+                    continue
+                base = _aware(row.captured_at) or now
+                row.expires_at = base + timedelta(days=retention)
+            updated += int(result.rowcount or 0)
         else:
-            if not row.is_saved:
-                continue
-            row.is_saved = False
-            row.saved_at = None
+            result = await db.execute(
+                text(
+                    """
+                    UPDATE screenshot_records
+                    SET is_saved = FALSE,
+                        saved_at = NULL,
+                        expires_at = captured_at + (:days * INTERVAL '1 day')
+                    WHERE organization_id = :org
+                      AND id = ANY(:ids)
+                      AND is_saved = TRUE
+                    """
+                ),
+                {
+                    "days": retention,
+                    "org": organization_id,
+                    "ids": list(chunk),
+                },
+            )
+            updated += int(result.rowcount or 0)
+
+    if updated:
+        await db.commit()
+    return updated
+
+
+async def _set_shots_saved_by_filter(
+    db: AsyncSession,
+    *,
+    organization_id: UUID,
+    saved: bool,
+    from_ts: datetime | None,
+    to_ts: datetime | None,
+    device_id: UUID | None,
+    include_mock: bool,
+) -> int:
+    """Single SQL UPDATE for day/hour saves — no ID payload."""
+    if from_ts is None and to_ts is None and device_id is None:
+        raise HTTPException(status_code=400, detail="Provide a time range or device filter")
+
+    now = datetime.now(UTC)
+    retention = await get_retention_days(db, organization_id) if not saved else 0
+    is_sqlite = get_settings().database_url.startswith("sqlite")
+
+    clauses = [
+        "organization_id = :org",
+    ]
+    params: dict = {"org": organization_id, "now": now, "days": retention}
+    if from_ts is not None:
+        clauses.append("captured_at >= :from_ts")
+        params["from_ts"] = from_ts
+    if to_ts is not None:
+        clauses.append("captured_at <= :to_ts")
+        params["to_ts"] = to_ts
+    if device_id is not None:
+        clauses.append("device_id = :device_id")
+        params["device_id"] = device_id
+    if not include_mock:
+        clauses.append("is_mock = FALSE" if not is_sqlite else "is_mock = 0")
+
+    where_sql = " AND ".join(clauses)
+
+    if saved:
+        sql = f"""
+            UPDATE screenshot_records
+            SET is_saved = {"TRUE" if not is_sqlite else "1"},
+                saved_at = :now,
+                expires_at = NULL
+            WHERE {where_sql}
+              AND is_saved = {"FALSE" if not is_sqlite else "0"}
+        """
+    elif is_sqlite:
+        # Mark unsaved first, then set expires in a follow-up via ORM ids of this filter.
+        sql = f"""
+            UPDATE screenshot_records
+            SET is_saved = 0, saved_at = NULL
+            WHERE {where_sql}
+              AND is_saved = 1
+        """
+    else:
+        sql = f"""
+            UPDATE screenshot_records
+            SET is_saved = FALSE,
+                saved_at = NULL,
+                expires_at = captured_at + (:days * INTERVAL '1 day')
+            WHERE {where_sql}
+              AND is_saved = TRUE
+        """
+
+    result = await db.execute(text(sql), params)
+    updated = int(result.rowcount or 0)
+
+    if saved is False and is_sqlite and updated:
+        # Apply retention expiry for sqlite rows we just unsaved in range.
+        q = select(ScreenshotRecord).where(
+            ScreenshotRecord.organization_id == organization_id,
+            ScreenshotRecord.is_saved.is_(False),
+            ScreenshotRecord.expires_at.is_(None),
+        )
+        if from_ts is not None:
+            q = q.where(ScreenshotRecord.captured_at >= from_ts)
+        if to_ts is not None:
+            q = q.where(ScreenshotRecord.captured_at <= to_ts)
+        if device_id is not None:
+            q = q.where(ScreenshotRecord.device_id == device_id)
+        if not include_mock:
+            q = q.where(ScreenshotRecord.is_mock.is_(False))
+        rows = (await db.execute(q.limit(100_000))).scalars().all()
+        for row in rows:
             base = _aware(row.captured_at) or now
             row.expires_at = base + timedelta(days=retention)
-            updated += 1
+
     if updated:
         await db.commit()
     return updated
@@ -601,9 +729,9 @@ async def save_screenshots_batch(
     admin: AdminContext = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> ScreenshotSaveBatchOut:
-    """Save or unsave many screenshots (batch / hour / day)."""
+    """Save or unsave many screenshots by id list (chunked bulk UPDATE)."""
     ids: list[UUID] = []
-    for raw in body.screenshot_ids[:20000]:
+    for raw in body.screenshot_ids[:100_000]:
         try:
             ids.append(UUID(raw))
         except ValueError:
@@ -613,6 +741,35 @@ async def save_screenshots_batch(
         organization_id=admin.organization_id,
         shot_ids=ids,
         saved=body.saved,
+    )
+    return ScreenshotSaveBatchOut(updated=updated, saved=body.saved)
+
+
+@router.post("/screenshots/save-filter", response_model=ScreenshotSaveBatchOut)
+async def save_screenshots_by_filter(
+    body: ScreenshotSaveFilterIn,
+    admin: AdminContext = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> ScreenshotSaveBatchOut:
+    """
+    Fast path for Save day / Save hour: one SQL UPDATE by time range.
+    Avoids shipping tens of thousands of UUIDs from the browser.
+    """
+    device_uuid: UUID | None = None
+    if body.device_id:
+        try:
+            device_uuid = UUID(body.device_id)
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="Invalid device_id") from exc
+
+    updated = await _set_shots_saved_by_filter(
+        db,
+        organization_id=admin.organization_id,
+        saved=body.saved,
+        from_ts=body.from_ts,
+        to_ts=body.to_ts,
+        device_id=device_uuid,
+        include_mock=body.include_mock,
     )
     return ScreenshotSaveBatchOut(updated=updated, saved=body.saved)
 
