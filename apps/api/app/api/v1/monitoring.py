@@ -2,10 +2,11 @@ import asyncio
 import base64
 import json
 from datetime import UTC, datetime, timedelta
+from pathlib import Path
 from uuid import UUID, uuid4
 
 from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
-from fastapi.responses import FileResponse
+from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -19,6 +20,7 @@ from app.schemas.monitoring import (
     ActivityStatsOut,
     AlertOut,
     OverviewOut,
+    ScreenshotExportIn,
     ScreenshotOut,
     ScreenshotSaveBatchIn,
     ScreenshotSaveBatchOut,
@@ -29,6 +31,7 @@ from app.schemas.monitoring import (
 from app.services.cleanup import get_retention_days
 from app.services.storage import resolve_screenshot_path, save_screenshot_bytes
 from app.services.video import cache_key, render_timelapse_mp4, video_cache_root
+from app.services.zip_stream import iter_store_zip
 
 router = APIRouter(tags=["monitoring"])
 
@@ -612,6 +615,106 @@ async def save_screenshots_batch(
         saved=body.saved,
     )
     return ScreenshotSaveBatchOut(updated=updated, saved=body.saved)
+
+
+def _export_member_name(row: ScreenshotRecord, used: set[str]) -> str:
+    ct = (row.content_type or "").lower()
+    if "png" in ct:
+        ext = "png"
+    elif "webp" in ct:
+        ext = "webp"
+    else:
+        ext = "jpg"
+    stamp = row.captured_at.astimezone(UTC).strftime("%Y%m%d_%H%M%S")
+    short = str(row.id).replace("-", "")[:8]
+    device = str(row.device_id).replace("-", "")[:8]
+    base = f"{device}_{stamp}_{short}.{ext}"
+    if base in used:
+        base = f"{device}_{stamp}_{short}_{str(row.id)[:6]}.{ext}"
+    used.add(base)
+    return base
+
+
+@router.post("/screenshots/export.zip")
+async def export_screenshots_zip(
+    body: ScreenshotExportIn,
+    admin: AdminContext = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> StreamingResponse:
+    """
+    Stream a ZIP of screenshot files from local storage.
+
+    Much faster than N browser image requests for large day exports
+    (tens of thousands of frames).
+    """
+    ids: list[UUID] = []
+    for raw in body.screenshot_ids[:100_000]:
+        try:
+            ids.append(UUID(raw))
+        except ValueError:
+            continue
+    if not ids:
+        raise HTTPException(status_code=400, detail="No screenshot ids")
+
+    # Preserve request order when possible; chunk IN queries for very large sets.
+    by_id: dict[UUID, ScreenshotRecord] = {}
+    chunk = 5000
+    for i in range(0, len(ids), chunk):
+        part = ids[i : i + chunk]
+        rows = (
+            await db.execute(
+                select(ScreenshotRecord).where(
+                    ScreenshotRecord.organization_id == admin.organization_id,
+                    ScreenshotRecord.id.in_(part),
+                )
+            )
+        ).scalars().all()
+        for row in rows:
+            by_id[row.id] = row
+
+    ordered = [by_id[i] for i in ids if i in by_id]
+    if not ordered:
+        raise HTTPException(status_code=404, detail="No matching screenshots")
+
+    from app.services.audit import write_audit
+
+    await write_audit(
+        db,
+        organization_id=admin.organization_id,
+        actor_user_id=admin.user.id,
+        action="screenshot.export_zip",
+        resource_type="screenshot_record",
+        resource_id=None,
+        details={"count": len(ordered)},
+    )
+
+    used_names: set[str] = set()
+    entries: list[tuple[str, Path]] = []
+    for row in ordered:
+        try:
+            path = resolve_screenshot_path(row.object_key)
+        except FileNotFoundError:
+            continue
+        entries.append((_export_member_name(row, used_names), path))
+
+    if not entries:
+        raise HTTPException(status_code=404, detail="Screenshot files missing on disk")
+
+    raw_name = (body.filename or "cu-screenshots.zip").strip() or "cu-screenshots.zip"
+    if not raw_name.lower().endswith(".zip"):
+        raw_name += ".zip"
+    # Prevent header injection
+    safe_name = "".join(c for c in raw_name if c.isalnum() or c in "._-")[:180] or "cu-screenshots.zip"
+
+    return StreamingResponse(
+        iter_store_zip(entries),
+        media_type="application/zip",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "Cache-Control": "no-store",
+            "X-Export-Count": str(len(entries)),
+        },
+    )
 
 
 @router.get("/screenshots/{screenshot_id}/image")

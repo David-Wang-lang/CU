@@ -37,6 +37,13 @@ class ScreenshotSaveBatchOut(BaseModel):
     saved: bool
 
 
+class ScreenshotExportIn(BaseModel):
+    """Export selected screenshots as a streaming ZIP (server-side)."""
+
+    screenshot_ids: list[str] = Field(default_factory=list, max_length=100_000)
+    filename: str | None = None
+
+
 class ActivityEventIn(BaseModel):
     event_type: str
     payload: dict = Field(default_factory=dict)

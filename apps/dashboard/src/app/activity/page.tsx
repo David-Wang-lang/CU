@@ -247,7 +247,9 @@ function ActivityInner() {
     if (
       shouldConfirmLargeExport(shots.length) &&
       !window.confirm(
-        `Download ${shots.length.toLocaleString()} frames as a ZIP? This may take a while.`,
+        `Download ${shots.length.toLocaleString()} frames as a ZIP?\n\n` +
+          `Large exports stream from the server (much faster than per-frame downloads). ` +
+          `Chrome/Edge will ask where to save the file.`,
       )
     ) {
       return;
@@ -777,6 +779,17 @@ function ModeTab({
   );
 }
 
+function formatProgressLabel(progress: DownloadProgress): string {
+  if (progress.unit === "bytes") {
+    const mb = (n: number) => (n / (1024 * 1024)).toFixed(n >= 10 * 1024 * 1024 ? 0 : 1);
+    if (progress.total > 1 && progress.done <= progress.total) {
+      return `${mb(progress.done)} / ${mb(progress.total)} MB`;
+    }
+    return `${mb(progress.done)} MB`;
+  }
+  return `${progress.done}/${progress.total}`;
+}
+
 function ActionBusyBar({
   mode,
   progress,
@@ -787,7 +800,7 @@ function ActionBusyBar({
   onCancel?: () => void;
 }) {
   const pct =
-    progress && progress.total > 0
+    progress && progress.total > 0 && progress.done <= progress.total
       ? Math.min(100, Math.round((progress.done / progress.total) * 100))
       : null;
   return (
@@ -797,7 +810,7 @@ function ActionBusyBar({
         <span className="truncate font-medium">
           {mode === "download"
             ? progress
-              ? `Downloading ${progress.done}/${progress.total}`
+              ? `Downloading ${formatProgressLabel(progress)}`
               : "Downloading…"
             : "Saving…"}
           {pct != null ? ` · ${pct}%` : ""}
