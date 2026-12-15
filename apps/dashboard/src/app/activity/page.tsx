@@ -1527,7 +1527,7 @@ async function fetchAllDayScreenshots(
   let toIso = dayRange.toIso;
 
   for (let page = 0; page < SCREENSHOT_MAX_PAGES; page++) {
-    const batch = await apiFetch<Shot[]>(
+    const batch: Shot[] = await apiFetch<Shot[]>(
       `/screenshots?limit=${SCREENSHOT_PAGE_SIZE}&include_mock=false` +
         `&from_ts=${encodeURIComponent(dayRange.fromIso)}` +
         `&to_ts=${encodeURIComponent(toIso)}` +
@@ -1561,7 +1561,7 @@ async function fetchSavedScreenshots(deviceId: string): Promise<Shot[]> {
   let toIso: string | null = null;
 
   for (let page = 0; page < SCREENSHOT_MAX_PAGES; page++) {
-    const batch = await apiFetch<Shot[]>(
+    const batch: Shot[] = await apiFetch<Shot[]>(
       `/screenshots?limit=${SCREENSHOT_PAGE_SIZE}&include_mock=false&saved_only=true` +
         (deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : "") +
         (toIso ? `&to_ts=${encodeURIComponent(toIso)}` : ""),
