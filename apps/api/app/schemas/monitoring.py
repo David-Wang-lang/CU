@@ -23,6 +23,18 @@ class ScreenshotOut(BaseModel):
     mouse_y: float | None = None
     mouse_buttons: int | None = None
     mouse_action: str | None = None
+    is_saved: bool = False
+    saved_at: datetime | None = None
+
+
+class ScreenshotSaveBatchIn(BaseModel):
+    screenshot_ids: list[str] = Field(default_factory=list)
+    saved: bool = True
+
+
+class ScreenshotSaveBatchOut(BaseModel):
+    updated: int
+    saved: bool
 
 
 class ActivityEventIn(BaseModel):

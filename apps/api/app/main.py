@@ -57,6 +57,8 @@ async def _ensure_schema_columns() -> None:
                 "mouse_y": "ALTER TABLE screenshot_records ADD COLUMN mouse_y FLOAT",
                 "mouse_buttons": "ALTER TABLE screenshot_records ADD COLUMN mouse_buttons INTEGER",
                 "mouse_action": "ALTER TABLE screenshot_records ADD COLUMN mouse_action VARCHAR(32)",
+                "is_saved": "ALTER TABLE screenshot_records ADD COLUMN is_saved BOOLEAN DEFAULT 0 NOT NULL",
+                "saved_at": "ALTER TABLE screenshot_records ADD COLUMN saved_at DATETIME",
             }
             for col, sql in alters.items():
                 if col not in shot_names:
@@ -92,6 +94,16 @@ async def _ensure_schema_columns() -> None:
         await conn.execute(
             text(
                 "ALTER TABLE devices ADD COLUMN IF NOT EXISTS is_hidden BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE screenshot_records ADD COLUMN IF NOT EXISTS is_saved BOOLEAN NOT NULL DEFAULT FALSE"
+            )
+        )
+        await conn.execute(
+            text(
+                "ALTER TABLE screenshot_records ADD COLUMN IF NOT EXISTS saved_at TIMESTAMPTZ"
             )
         )
 

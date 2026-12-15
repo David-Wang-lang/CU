@@ -35,6 +35,7 @@ async def run_cleanup_for_org(db: AsyncSession, organization_id: UUID) -> dict[s
         select(ScreenshotRecord).where(
             ScreenshotRecord.organization_id == organization_id,
             ScreenshotRecord.captured_at < cutoff,
+            ScreenshotRecord.is_saved.is_(False),
         )
     )
     rows = list(result.scalars().all())

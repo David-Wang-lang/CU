@@ -183,7 +183,9 @@ export default function StoragePage() {
         <p className="mt-3 text-xs text-muted">
           Current effective retention:{" "}
           {a?.retention_days ?? retention.data?.retention_days ?? "—"} days.
-          Screenshots older than that are deleted. 3 or 5 days is the usual
+          Screenshots older than that are deleted, except ones marked{" "}
+          <span className="font-medium text-foreground">Saved</span> on
+          Activity — those stay until you Unsave them. 3 or 5 days is the usual
           choice. Cleanup runs hourly in the API process (and via Celery when
           Redis is available).
         </p>

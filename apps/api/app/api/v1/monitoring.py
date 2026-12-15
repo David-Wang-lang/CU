@@ -20,6 +20,8 @@ from app.schemas.monitoring import (
     AlertOut,
     OverviewOut,
     ScreenshotOut,
+    ScreenshotSaveBatchIn,
+    ScreenshotSaveBatchOut,
     ScreenshotUploadResponse,
     VideoRenderOut,
     VideoSegmentOut,
@@ -48,6 +50,70 @@ def _aware(dt: datetime | None) -> datetime | None:
     if dt.tzinfo is None:
         return dt.replace(tzinfo=UTC)
     return dt
+
+
+def _screenshot_out(r: ScreenshotRecord) -> ScreenshotOut:
+    return ScreenshotOut(
+        id=str(r.id),
+        device_id=str(r.device_id),
+        captured_at=r.captured_at,
+        monitor_index=r.monitor_index,
+        content_type=r.content_type,
+        byte_size=r.byte_size,
+        is_mock=r.is_mock,
+        image_url=f"/api/v1/screenshots/{r.id}/image",
+        mouse_x=r.mouse_x,
+        mouse_y=r.mouse_y,
+        mouse_buttons=r.mouse_buttons,
+        mouse_action=r.mouse_action,
+        is_saved=bool(getattr(r, "is_saved", False)),
+        saved_at=getattr(r, "saved_at", None),
+    )
+
+
+async def _set_shots_saved(
+    db: AsyncSession,
+    *,
+    organization_id: UUID,
+    shot_ids: list[UUID],
+    saved: bool,
+) -> int:
+    if not shot_ids:
+        return 0
+    rows = list(
+        (
+            await db.execute(
+                select(ScreenshotRecord).where(
+                    ScreenshotRecord.organization_id == organization_id,
+                    ScreenshotRecord.id.in_(shot_ids),
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    now = datetime.now(UTC)
+    retention = await get_retention_days(db, organization_id) if not saved else 0
+    updated = 0
+    for row in rows:
+        if saved:
+            if row.is_saved:
+                continue
+            row.is_saved = True
+            row.saved_at = now
+            row.expires_at = None
+            updated += 1
+        else:
+            if not row.is_saved:
+                continue
+            row.is_saved = False
+            row.saved_at = None
+            base = _aware(row.captured_at) or now
+            row.expires_at = base + timedelta(days=retention)
+            updated += 1
+    if updated:
+        await db.commit()
+    return updated
 
 
 @router.get("/overview", response_model=OverviewOut)
@@ -258,6 +324,7 @@ async def list_screenshots(
     from_ts: datetime | None = None,
     to_ts: datetime | None = None,
     include_mock: bool = False,
+    saved_only: bool = False,
     admin: AdminContext = Depends(get_current_admin),
     db: AsyncSession = Depends(get_db),
 ) -> list[ScreenshotOut]:
@@ -277,25 +344,11 @@ async def list_screenshots(
         stmt = stmt.where(ScreenshotRecord.captured_at <= to_ts)
     if not include_mock:
         stmt = stmt.where(ScreenshotRecord.is_mock.is_(False))
+    if saved_only:
+        stmt = stmt.where(ScreenshotRecord.is_saved.is_(True))
     rows = list((await db.execute(stmt)).scalars().all())
     rows.reverse()
-    return [
-        ScreenshotOut(
-            id=str(r.id),
-            device_id=str(r.device_id),
-            captured_at=r.captured_at,
-            monitor_index=r.monitor_index,
-            content_type=r.content_type,
-            byte_size=r.byte_size,
-            is_mock=r.is_mock,
-            image_url=f"/api/v1/screenshots/{r.id}/image",
-            mouse_x=r.mouse_x,
-            mouse_y=r.mouse_y,
-            mouse_buttons=r.mouse_buttons,
-            mouse_action=r.mouse_action,
-        )
-        for r in rows
-    ]
+    return [_screenshot_out(r) for r in rows]
 
 
 @router.get("/activity/video-segments", response_model=list[VideoSegmentOut])
@@ -485,6 +538,80 @@ async def prepare_activity_video(
         ),
         byte_size=out.stat().st_size,
     )
+
+
+@router.post("/screenshots/{screenshot_id}/save", response_model=ScreenshotOut)
+async def save_screenshot(
+    screenshot_id: UUID,
+    admin: AdminContext = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> ScreenshotOut:
+    """Mark a screenshot as permanently saved (skipped by retention cleanup)."""
+    result = await db.execute(
+        select(ScreenshotRecord).where(
+            ScreenshotRecord.id == screenshot_id,
+            ScreenshotRecord.organization_id == admin.organization_id,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    await _set_shots_saved(
+        db,
+        organization_id=admin.organization_id,
+        shot_ids=[row.id],
+        saved=True,
+    )
+    await db.refresh(row)
+    return _screenshot_out(row)
+
+
+@router.delete("/screenshots/{screenshot_id}/save", response_model=ScreenshotOut)
+async def unsave_screenshot(
+    screenshot_id: UUID,
+    admin: AdminContext = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> ScreenshotOut:
+    """Remove permanent save; retention expiry applies again."""
+    result = await db.execute(
+        select(ScreenshotRecord).where(
+            ScreenshotRecord.id == screenshot_id,
+            ScreenshotRecord.organization_id == admin.organization_id,
+        )
+    )
+    row = result.scalar_one_or_none()
+    if row is None:
+        raise HTTPException(status_code=404, detail="Not found")
+    await _set_shots_saved(
+        db,
+        organization_id=admin.organization_id,
+        shot_ids=[row.id],
+        saved=False,
+    )
+    await db.refresh(row)
+    return _screenshot_out(row)
+
+
+@router.post("/screenshots/save-batch", response_model=ScreenshotSaveBatchOut)
+async def save_screenshots_batch(
+    body: ScreenshotSaveBatchIn,
+    admin: AdminContext = Depends(get_current_admin),
+    db: AsyncSession = Depends(get_db),
+) -> ScreenshotSaveBatchOut:
+    """Save or unsave many screenshots (batch / hour / day)."""
+    ids: list[UUID] = []
+    for raw in body.screenshot_ids[:20000]:
+        try:
+            ids.append(UUID(raw))
+        except ValueError:
+            continue
+    updated = await _set_shots_saved(
+        db,
+        organization_id=admin.organization_id,
+        shot_ids=ids,
+        saved=body.saved,
+    )
+    return ScreenshotSaveBatchOut(updated=updated, saved=body.saved)
 
 
 @router.get("/screenshots/{screenshot_id}/image")

@@ -112,6 +112,9 @@ async def update_retention(
         )
     ).scalars().all()
     for shot in shots:
+        if getattr(shot, "is_saved", False):
+            shot.expires_at = None
+            continue
         base = shot.captured_at
         if base.tzinfo is None:
             base = base.replace(tzinfo=UTC)

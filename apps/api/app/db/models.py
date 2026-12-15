@@ -209,6 +209,9 @@ class ScreenshotRecord(Base):
     mouse_buttons: Mapped[int | None] = mapped_column(Integer, nullable=True)
     mouse_action: Mapped[str | None] = mapped_column(String(32), nullable=True)
     expires_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), index=True)
+    # Permanently kept until admin unsaves; excluded from retention cleanup.
+    is_saved: Mapped[bool] = mapped_column(Boolean, default=False, index=True)
+    saved_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

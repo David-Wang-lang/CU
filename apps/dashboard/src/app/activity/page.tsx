@@ -2,10 +2,19 @@
 
 import { Suspense, useEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
+import { Bookmark, BookmarkCheck, Download } from "lucide-react";
 
 import { AppShell } from "@/components/layout/app-shell";
 import { apiFetch, getAccessToken, getApiBase } from "@/lib/api";
+import {
+  downloadShotsZip,
+  downloadSingleShot,
+  shouldConfirmLargeExport,
+  zipFileName,
+  type DownloadProgress,
+  type DownloadShot,
+} from "@/lib/download-shots";
 
 type Device = { id: string; name: string };
 type Shot = {
@@ -18,6 +27,8 @@ type Shot = {
   mouse_y?: number | null;
   mouse_buttons?: number | null;
   mouse_action?: string | null;
+  is_saved?: boolean;
+  saved_at?: string | null;
 };
 type Stats = {
   active_seconds: number;
@@ -75,8 +86,14 @@ function ActivityInner() {
   const fps = Number(params.get("fps") ?? "3") || 3;
   const dayParam = params.get("day") ?? "today";
   const openBucket = params.get("bucket") ?? params.get("minute") ?? "";
+  const savedOnly = params.get("saved") === "1";
   const [selectedSegmentId, setSelectedSegmentId] = useState<string | null>(null);
   const [filmIndex, setFilmIndex] = useState(0);
+  const [dlBusy, setDlBusy] = useState<string | null>(null);
+  const [dlProgress, setDlProgress] = useState<DownloadProgress | null>(null);
+  const [saveBusy, setSaveBusy] = useState<string | null>(null);
+  const dlAbortRef = useRef<AbortController | null>(null);
+  const qc = useQueryClient();
 
   function setParams(updates: Record<string, string>) {
     const next = new URLSearchParams(params.toString());
@@ -105,8 +122,11 @@ function ActivityInner() {
   }, [devices.data]);
 
   const shots = useQuery({
-    queryKey: ["screenshots", deviceId, dayKey],
-    queryFn: () => fetchAllDayScreenshots(dayRange, deviceId),
+    queryKey: ["screenshots", deviceId, dayKey, savedOnly],
+    queryFn: () =>
+      savedOnly
+        ? fetchSavedScreenshots(deviceId)
+        : fetchAllDayScreenshots(dayRange, deviceId),
     refetchInterval: mode === "screenshot" ? 20_000 : false,
     staleTime: 10_000,
   });
@@ -133,9 +153,16 @@ function ActivityInner() {
   const dayFrames = useMemo(() => {
     let list = (shots.data ?? []).filter((s) => !s.is_mock);
     if (deviceId) list = list.filter((s) => s.device_id === deviceId);
+    if (savedOnly) {
+      // All permanently saved frames (survive retention); optional day chip still filters.
+      if (dayParam !== "all") {
+        list = list.filter((s) => localDayKey(new Date(s.captured_at)) === dayKey);
+      }
+      return list;
+    }
     // Keep a local-day guard in case API timezone parsing drifts.
     return list.filter((s) => localDayKey(new Date(s.captured_at)) === dayKey);
-  }, [shots.data, deviceId, dayKey]);
+  }, [shots.data, deviceId, dayKey, savedOnly, dayParam]);
 
   const bucketGroups = useMemo(
     () => groupShotsByBucket(dayFrames, groupMinutes, deviceNameById),
@@ -198,6 +225,133 @@ function ActivityInner() {
   }, [displayed.length, filmIndex]);
 
   const selectedShot = displayed[filmIndex] ?? null;
+
+  const deviceFilterLabel = deviceId
+    ? deviceNameById.get(deviceId) ?? "device"
+    : "all";
+
+  function toDownloadShots(list: Shot[]): DownloadShot[] {
+    return list.map((s) => ({
+      id: s.id,
+      captured_at: s.captured_at,
+      deviceLabel: deviceNameById.get(s.device_id) ?? deviceFilterLabel,
+    }));
+  }
+
+  async function runZipDownload(
+    key: string,
+    shots: Shot[],
+    label: string,
+  ) {
+    if (!shots.length || dlBusy) return;
+    if (
+      shouldConfirmLargeExport(shots.length) &&
+      !window.confirm(
+        `Download ${shots.length.toLocaleString()} frames as a ZIP? This may take a while.`,
+      )
+    ) {
+      return;
+    }
+    dlAbortRef.current?.abort();
+    const ac = new AbortController();
+    dlAbortRef.current = ac;
+    setDlBusy(key);
+    setDlProgress({ done: 0, total: shots.length });
+    try {
+      await downloadShotsZip(toDownloadShots(shots), zipFileName({
+        deviceLabel: deviceFilterLabel,
+        dayKey,
+        label,
+      }), {
+        signal: ac.signal,
+        onProgress: setDlProgress,
+      });
+    } catch (e) {
+      if ((e as DOMException)?.name !== "AbortError") {
+        window.alert(
+          e instanceof Error ? e.message : "Download failed.",
+        );
+      }
+    } finally {
+      if (dlAbortRef.current === ac) dlAbortRef.current = null;
+      setDlBusy(null);
+      setDlProgress(null);
+    }
+  }
+
+  async function runSingleDownload(shot: Shot | null) {
+    if (!shot || dlBusy) return;
+    const key = `frame:${shot.id}`;
+    dlAbortRef.current?.abort();
+    const ac = new AbortController();
+    dlAbortRef.current = ac;
+    setDlBusy(key);
+    setDlProgress(null);
+    try {
+      await downloadSingleShot(
+        {
+          id: shot.id,
+          captured_at: shot.captured_at,
+          deviceLabel: deviceNameById.get(shot.device_id) ?? deviceFilterLabel,
+        },
+        ac.signal,
+      );
+    } catch (e) {
+      if ((e as DOMException)?.name !== "AbortError") {
+        window.alert(
+          e instanceof Error ? e.message : "Download failed.",
+        );
+      }
+    } finally {
+      if (dlAbortRef.current === ac) dlAbortRef.current = null;
+      setDlBusy(null);
+    }
+  }
+
+  function cancelDownload() {
+    dlAbortRef.current?.abort();
+    dlAbortRef.current = null;
+    setDlBusy(null);
+    setDlProgress(null);
+  }
+
+  async function runSaveShots(key: string, shots: Shot[], saved: boolean) {
+    if (!shots.length || saveBusy) return;
+    setSaveBusy(key);
+    try {
+      await apiFetch<{ updated: number; saved: boolean }>(
+        "/screenshots/save-batch",
+        {
+          method: "POST",
+          body: JSON.stringify({
+            screenshot_ids: shots.map((s) => s.id),
+            saved,
+          }),
+        },
+      );
+      await qc.invalidateQueries({ queryKey: ["screenshots"] });
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : "Save failed.");
+    } finally {
+      setSaveBusy(null);
+    }
+  }
+
+  async function runSaveOne(shot: Shot | null, saved: boolean) {
+    if (!shot || saveBusy) return;
+    setSaveBusy(`frame:${shot.id}`);
+    try {
+      await apiFetch(
+        `/screenshots/${encodeURIComponent(shot.id)}/save`,
+        { method: saved ? "POST" : "DELETE" },
+      );
+      await qc.invalidateQueries({ queryKey: ["screenshots"] });
+    } catch (e) {
+      window.alert(e instanceof Error ? e.message : "Save failed.");
+    } finally {
+      setSaveBusy(null);
+    }
+  }
 
   return (
     <AppShell
@@ -318,16 +472,77 @@ function ActivityInner() {
               </select>
             </label>
           )}
+
+          {mode === "screenshot" ? (
+            <ModeTab
+              active={savedOnly}
+              onClick={() =>
+                setParams({
+                  saved: savedOnly ? "" : "1",
+                  bucket: "",
+                })
+              }
+              label="Saved"
+            />
+          ) : null}
         </div>
 
-        <p className="shrink-0 text-xs text-muted">
-          Active {stats.data?.active_seconds ?? "—"}s · Idle{" "}
-          {stats.data?.idle_seconds ?? "—"}s · Keys{" "}
-          {stats.data?.keystroke_count ?? "—"} ·{" "}
-          {mode === "screenshot"
-            ? `${bucketGroups.length} batches · ${dayFrames.length} frames`
-            : `${segmentList.length} clips`}
-        </p>
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <p className="text-xs text-muted">
+            Active {stats.data?.active_seconds ?? "—"}s · Idle{" "}
+            {stats.data?.idle_seconds ?? "—"}s · Keys{" "}
+            {stats.data?.keystroke_count ?? "—"} ·{" "}
+            {mode === "screenshot"
+              ? `${bucketGroups.length} batches · ${dayFrames.length} frames${
+                  savedOnly ? " (saved)" : ""
+                }`
+              : `${segmentList.length} clips`}
+          </p>
+          {mode === "screenshot" && dayFrames.length > 0 && !openBucket ? (
+            <>
+              <button
+                type="button"
+                disabled={!!dlBusy}
+                onClick={() => runZipDownload("day", dayFrames, "day")}
+                className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-foreground hover:border-accent disabled:opacity-50"
+              >
+                <Download className="h-3 w-3" />
+                Download day
+              </button>
+              <button
+                type="button"
+                disabled={!!saveBusy}
+                onClick={() => {
+                  const allSaved = dayFrames.every((s) => s.is_saved);
+                  void runSaveShots("day", dayFrames, !allSaved);
+                }}
+                className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-1 text-xs text-foreground hover:border-accent disabled:opacity-50"
+                title="Keep permanently — skipped by retention cleanup until unsaved"
+              >
+                {dayFrames.every((s) => s.is_saved) ? (
+                  <BookmarkCheck className="h-3 w-3" />
+                ) : (
+                  <Bookmark className="h-3 w-3" />
+                )}
+                {dayFrames.every((s) => s.is_saved) ? "Unsave day" : "Save day"}
+              </button>
+            </>
+          ) : null}
+          {dlBusy ? (
+            <span className="inline-flex items-center gap-2 text-xs text-muted">
+              {dlProgress
+                ? `Downloading ${dlProgress.done}/${dlProgress.total}…`
+                : "Downloading…"}
+              <button
+                type="button"
+                className="underline hover:text-foreground"
+                onClick={cancelDownload}
+              >
+                Cancel
+              </button>
+            </span>
+          ) : null}
+        </div>
 
         <div className="min-h-0 flex-1 overflow-hidden">
           {mode === "screenshot" ? (
@@ -344,9 +559,48 @@ function ActivityInner() {
                   ? "Could not load screenshots for this device."
                   : null
               }
+              dlBusy={dlBusy}
+              saveBusy={saveBusy}
               onOpenBucket={(key) => setParams({ bucket: key })}
               onCloseBucket={() => setParams({ bucket: "" })}
               onSelectFrame={setFilmIndex}
+              onDownloadFrame={(shot) =>
+                runSingleDownload(shot ?? selectedShot)
+              }
+              onDownloadBatch={() => {
+                const group = bucketGroups.find((g) => g.key === openBucket);
+                if (!group) return;
+                // Filmstrip respects Every stride (displayed frames).
+                void runZipDownload(
+                  `batch:${group.key}`,
+                  displayed.length ? displayed : group.shots,
+                  `batch-${group.timeRange}`,
+                );
+              }}
+              onDownloadHour={(section) => {
+                const list = section.groups.flatMap((g) => g.shots);
+                void runZipDownload(
+                  `hour:${section.key}`,
+                  list,
+                  `hour-${section.label}`,
+                );
+              }}
+              onSaveFrame={(shot, saved) => {
+                void runSaveOne(shot ?? selectedShot, saved);
+              }}
+              onSaveBatch={(saved) => {
+                const group = bucketGroups.find((g) => g.key === openBucket);
+                if (!group) return;
+                void runSaveShots(
+                  `batch:${group.key}`,
+                  displayed.length ? displayed : group.shots,
+                  saved,
+                );
+              }}
+              onSaveHour={(section, saved) => {
+                const list = section.groups.flatMap((g) => g.shots);
+                void runSaveShots(`hour:${section.key}`, list, saved);
+              }}
             />
           ) : (
             <VideoMode
@@ -527,9 +781,17 @@ function ScreenshotMode({
   filmIndex,
   loading,
   error,
+  dlBusy,
+  saveBusy,
   onOpenBucket,
   onCloseBucket,
   onSelectFrame,
+  onDownloadFrame,
+  onDownloadBatch,
+  onDownloadHour,
+  onSaveFrame,
+  onSaveBatch,
+  onSaveHour,
 }: {
   groups: BucketGroup[];
   hourSections: HourSection[];
@@ -539,9 +801,17 @@ function ScreenshotMode({
   filmIndex: number;
   loading: boolean;
   error: string | null;
+  dlBusy: string | null;
+  saveBusy: string | null;
   onOpenBucket: (key: string) => void;
   onCloseBucket: () => void;
   onSelectFrame: (index: number) => void;
+  onDownloadFrame: (shot?: Shot | null) => void;
+  onDownloadBatch: () => void;
+  onDownloadHour: (section: HourSection) => void;
+  onSaveFrame: (shot: Shot | null | undefined, saved: boolean) => void;
+  onSaveBatch: (saved: boolean) => void;
+  onSaveHour: (section: HourSection, saved: boolean) => void;
 }) {
   useEffect(() => {
     if (!openBucket || frames.length === 0) return;
@@ -578,6 +848,10 @@ function ScreenshotMode({
     return (
       <div className="flex h-full items-center justify-center rounded-lg border border-border bg-surface p-8 text-center text-sm text-muted">
         No screenshots for this day.
+        <br />
+        <span className="mt-1 block text-xs">
+          Use Save on a frame/batch to keep images past retention.
+        </span>
       </div>
     );
   }
@@ -596,13 +870,65 @@ function ScreenshotMode({
               {frames.length} frame{frames.length === 1 ? "" : "s"} · ← → to move
             </p>
           </div>
-          <button
-            type="button"
-            className="rounded-md border border-border px-3 py-1.5 text-sm"
-            onClick={onCloseBucket}
-          >
-            Back
-          </button>
+          <div className="flex flex-wrap items-center gap-2">
+            <button
+              type="button"
+              disabled={!selectedShot || !!dlBusy}
+              onClick={() => onDownloadFrame(selectedShot)}
+              className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Download
+            </button>
+            <button
+              type="button"
+              disabled={!selectedShot || !!saveBusy}
+              onClick={() =>
+                onSaveFrame(selectedShot, !selectedShot?.is_saved)
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50"
+              title="Keep on server permanently (not deleted by retention)"
+            >
+              {selectedShot?.is_saved ? (
+                <BookmarkCheck className="h-3.5 w-3.5" />
+              ) : (
+                <Bookmark className="h-3.5 w-3.5" />
+              )}
+              {selectedShot?.is_saved ? "Unsave" : "Save"}
+            </button>
+            <button
+              type="button"
+              disabled={!frames.length || !!dlBusy}
+              onClick={onDownloadBatch}
+              className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50"
+            >
+              <Download className="h-3.5 w-3.5" />
+              Download batch ZIP
+            </button>
+            <button
+              type="button"
+              disabled={!frames.length || !!saveBusy}
+              onClick={() =>
+                onSaveBatch(frames.every((s) => s.is_saved) ? false : true)
+              }
+              className="inline-flex items-center gap-1 rounded-md border border-border px-3 py-1.5 text-sm disabled:opacity-50"
+              title="Keep batch permanently until unsaved"
+            >
+              {frames.every((s) => s.is_saved) ? (
+                <BookmarkCheck className="h-3.5 w-3.5" />
+              ) : (
+                <Bookmark className="h-3.5 w-3.5" />
+              )}
+              {frames.every((s) => s.is_saved) ? "Unsave batch" : "Save batch"}
+            </button>
+            <button
+              type="button"
+              className="rounded-md border border-border px-3 py-1.5 text-sm"
+              onClick={onCloseBucket}
+            >
+              Back
+            </button>
+          </div>
         </div>
 
         <div className="relative flex min-h-0 flex-1 items-center justify-center bg-slate-950 p-3">
@@ -647,29 +973,45 @@ function ScreenshotMode({
             {frames.map((shot, index) => {
               const active = index === filmIndex;
               return (
-                <button
+                <div
                   key={shot.id}
-                  type="button"
-                  onClick={() => onSelectFrame(index)}
                   className={`relative h-16 w-28 shrink-0 overflow-hidden rounded border ${
                     active
                       ? "border-accent ring-1 ring-accent"
                       : "border-border"
                   }`}
                 >
-                  <AuthImage
-                    shotId={shot.id}
-                    alt=""
-                    className="h-full w-full"
-                  />
-                  <span className="absolute bottom-0 left-0 right-0 bg-black/55 px-1 text-[10px] text-white">
+                  <button
+                    type="button"
+                    onClick={() => onSelectFrame(index)}
+                    className="absolute inset-0"
+                  >
+                    <AuthImage
+                      shotId={shot.id}
+                      alt=""
+                      className="h-full w-full"
+                    />
+                  </button>
+                  <span className="pointer-events-none absolute bottom-0 left-0 right-0 bg-black/55 px-1 text-[10px] text-white">
                     {new Date(shot.captured_at).toLocaleTimeString(undefined, {
                       hour: "numeric",
                       minute: "2-digit",
                       second: "2-digit",
                     })}
                   </span>
-                </button>
+                  <button
+                    type="button"
+                    title="Download frame"
+                    disabled={!!dlBusy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      onDownloadFrame(shot);
+                    }}
+                    className="absolute right-0.5 top-0.5 rounded bg-black/60 p-0.5 text-white hover:bg-black/80 disabled:opacity-40"
+                  >
+                    <Download className="h-3 w-3" />
+                  </button>
+                </div>
               );
             })}
           </div>
@@ -684,16 +1026,53 @@ function ScreenshotMode({
         <div className="flex flex-col gap-5">
           {hourSections.map((section) => (
             <section key={section.key}>
-              <div className="mb-2 flex items-baseline justify-between gap-2 border-b border-border pb-1.5">
+              <div className="mb-2 flex flex-wrap items-center justify-between gap-2 border-b border-border pb-1.5">
                 <h2 className="text-sm font-semibold text-foreground">
                   {section.label}
                 </h2>
-                <p className="text-xs text-muted">
-                  {section.groups.length} batch
-                  {section.groups.length === 1 ? "" : "es"} ·{" "}
-                  {section.frameCount} frame
-                  {section.frameCount === 1 ? "" : "s"}
-                </p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-xs text-muted">
+                    {section.groups.length} batch
+                    {section.groups.length === 1 ? "" : "es"} ·{" "}
+                    {section.frameCount} frame
+                    {section.frameCount === 1 ? "" : "s"}
+                  </p>
+                  <button
+                    type="button"
+                    disabled={!!dlBusy || section.frameCount === 0}
+                    onClick={() => onDownloadHour(section)}
+                    className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:border-accent disabled:opacity-50"
+                  >
+                    <Download className="h-3 w-3" />
+                    Download hour
+                  </button>
+                  <button
+                    type="button"
+                    disabled={!!saveBusy || section.frameCount === 0}
+                    onClick={() => {
+                      const list = section.groups.flatMap((g) => g.shots);
+                      onSaveHour(
+                        section,
+                        list.every((s) => s.is_saved) ? false : true,
+                      );
+                    }}
+                    className="inline-flex items-center gap-1 rounded-md border border-border px-2 py-0.5 text-xs text-foreground hover:border-accent disabled:opacity-50"
+                    title="Keep hour permanently until unsaved"
+                  >
+                    {section.groups
+                      .flatMap((g) => g.shots)
+                      .every((s) => s.is_saved) ? (
+                      <BookmarkCheck className="h-3 w-3" />
+                    ) : (
+                      <Bookmark className="h-3 w-3" />
+                    )}
+                    {section.groups
+                      .flatMap((g) => g.shots)
+                      .every((s) => s.is_saved)
+                      ? "Unsave hour"
+                      : "Save hour"}
+                  </button>
+                </div>
               </div>
               <div className="grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-4 xl:grid-cols-5">
                 {section.groups.map((group) => (
@@ -712,6 +1091,11 @@ function ScreenshotMode({
                       <span className="absolute right-1.5 top-1.5 rounded bg-black/65 px-1.5 py-0.5 text-[10px] text-white">
                         {group.shots.length}
                       </span>
+                      {group.shots.some((s) => s.is_saved) ? (
+                        <span className="absolute left-1.5 top-1.5 rounded bg-accent/90 px-1.5 py-0.5 text-[10px] text-accent-fg">
+                          Saved
+                        </span>
+                      ) : null}
                     </div>
                     <div className="px-2.5 py-1.5">
                       <div className="text-sm font-medium">
@@ -1164,6 +1548,34 @@ async function fetchAllDayScreenshots(
     if (!Number.isFinite(oldestMs)) break;
     toIso = new Date(oldestMs).toISOString();
     if (new Date(toIso).getTime() < new Date(dayRange.fromIso).getTime()) break;
+  }
+
+  merged.sort((a, b) => (a.captured_at < b.captured_at ? -1 : 1));
+  return merged;
+}
+
+/** All permanently saved screenshots (paginated newest→oldest). */
+async function fetchSavedScreenshots(deviceId: string): Promise<Shot[]> {
+  const merged: Shot[] = [];
+  const seen = new Set<string>();
+  let toIso: string | null = null;
+
+  for (let page = 0; page < SCREENSHOT_MAX_PAGES; page++) {
+    const batch = await apiFetch<Shot[]>(
+      `/screenshots?limit=${SCREENSHOT_PAGE_SIZE}&include_mock=false&saved_only=true` +
+        (deviceId ? `&device_id=${encodeURIComponent(deviceId)}` : "") +
+        (toIso ? `&to_ts=${encodeURIComponent(toIso)}` : ""),
+    );
+    if (!batch.length) break;
+    for (const shot of batch) {
+      if (seen.has(shot.id)) continue;
+      seen.add(shot.id);
+      merged.push(shot);
+    }
+    if (batch.length < SCREENSHOT_PAGE_SIZE) break;
+    const oldestMs = new Date(batch[0].captured_at).getTime() - 1;
+    if (!Number.isFinite(oldestMs)) break;
+    toIso = new Date(oldestMs).toISOString();
   }
 
   merged.sort((a, b) => (a.captured_at < b.captured_at ? -1 : 1));
