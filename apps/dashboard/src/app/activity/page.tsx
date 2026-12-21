@@ -1,6 +1,6 @@
 "use client";
 
-import { Suspense, useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { usePathname, useRouter, useSearchParams } from "next/navigation";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Bookmark, BookmarkCheck, Download, Loader2 } from "lucide-react";
@@ -94,6 +94,7 @@ function ActivityInner() {
   const [dlProgress, setDlProgress] = useState<DownloadProgress | null>(null);
   const [saveBusy, setSaveBusy] = useState<string | null>(null);
   const dlAbortRef = useRef<AbortController | null>(null);
+  const filmEdgeRef = useRef<"start" | "end">("start");
   const qc = useQueryClient();
   const toast = useToast();
 
@@ -219,12 +220,14 @@ function ActivityInner() {
   }, [mode, segmentList, selectedSegmentId]);
 
   useEffect(() => {
-    setFilmIndex(0);
+    const edge = filmEdgeRef.current;
+    filmEdgeRef.current = "start";
+    const len = displayed.length;
+    setFilmIndex(edge === "end" ? Math.max(0, len - 1) : 0);
+    // Only when the open batch (or stride) changes — not when a refetch
+    // changes the frame count while the viewer is already open.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [openBucket, displayEvery]);
-
-  useEffect(() => {
-    if (filmIndex >= displayed.length) setFilmIndex(0);
-  }, [displayed.length, filmIndex]);
 
   const selectedShot = displayed[filmIndex] ?? null;
 
@@ -640,7 +643,10 @@ function ActivityInner() {
               dlProgress={dlProgress}
               saveBusy={saveBusy}
               onCancelDownload={cancelDownload}
-              onOpenBucket={(key) => setParams({ bucket: key })}
+              onOpenBucket={(key, edge) => {
+                filmEdgeRef.current = edge ?? "start";
+                setParams({ bucket: key });
+              }}
               onCloseBucket={() => setParams({ bucket: "" })}
               onSelectFrame={setFilmIndex}
               onDownloadFrame={(shot) =>
@@ -957,7 +963,7 @@ function ScreenshotMode({
   dlProgress: DownloadProgress | null;
   saveBusy: string | null;
   onCancelDownload: () => void;
-  onOpenBucket: (key: string) => void;
+  onOpenBucket: (key: string, edge?: "start" | "end") => void;
   onCloseBucket: () => void;
   onSelectFrame: (index: number) => void;
   onDownloadFrame: (shot?: Shot | null) => void;
@@ -974,22 +980,86 @@ function ScreenshotMode({
   const frameSaving = !!selectedShot && saveBusy === frameSaveKey;
   const batchDownloading = !!batchKey && dlBusy === batchKey;
   const batchSaving = !!batchKey && saveBusy === batchKey;
+  const listRef = useRef<HTMLDivElement>(null);
+  const stripRef = useRef<HTMLDivElement>(null);
+  const savedScroll = useRef(0);
+  const pendingRestore = useRef(false);
+  const lastBucket = useRef("");
+
+  const flatGroups = useMemo(
+    () => hourSections.flatMap((section) => section.groups),
+    [hourSections],
+  );
+  const bucketIndex = flatGroups.findIndex((g) => g.key === openBucket);
+  const prevGroup = bucketIndex > 0 ? flatGroups[bucketIndex - 1] : null;
+  const nextGroup =
+    bucketIndex >= 0 && bucketIndex < flatGroups.length - 1
+      ? flatGroups[bucketIndex + 1]
+      : null;
+
+  function openGroup(key: string) {
+    if (listRef.current) savedScroll.current = listRef.current.scrollTop;
+    lastBucket.current = key;
+    pendingRestore.current = true;
+    onOpenBucket(key);
+  }
+
+  useLayoutEffect(() => {
+    if (openBucket || !pendingRestore.current) return;
+    const el = listRef.current;
+    if (!el) return;
+    el.scrollTop = savedScroll.current;
+    const card = lastBucket.current
+      ? el.querySelector(`[data-bucket="${CSS.escape(lastBucket.current)}"]`)
+      : null;
+    card?.scrollIntoView({ block: "nearest" });
+    pendingRestore.current = false;
+  }, [openBucket]);
+
+  useEffect(() => {
+    if (!openBucket) return;
+    const thumb = stripRef.current?.querySelector('[data-active="true"]');
+    thumb?.scrollIntoView({ inline: "center", block: "nearest" });
+  }, [openBucket, filmIndex]);
+
   useEffect(() => {
     if (!openBucket || frames.length === 0) return;
     const onKey = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCloseBucket();
+      const tag = (e.target as HTMLElement | null)?.tagName;
+      if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+      if (e.key === "Escape") {
+        onCloseBucket();
+        return;
+      }
       if (e.key === "ArrowLeft") {
         e.preventDefault();
-        onSelectFrame(Math.max(0, filmIndex - 1));
+        if (filmIndex <= 0) {
+          if (prevGroup) onOpenBucket(prevGroup.key, "end");
+          return;
+        }
+        onSelectFrame(filmIndex - 1);
       }
       if (e.key === "ArrowRight") {
         e.preventDefault();
-        onSelectFrame(Math.min(frames.length - 1, filmIndex + 1));
+        if (filmIndex >= frames.length - 1) {
+          if (nextGroup) onOpenBucket(nextGroup.key, "start");
+          return;
+        }
+        onSelectFrame(filmIndex + 1);
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [openBucket, frames.length, filmIndex, onCloseBucket, onSelectFrame]);
+  }, [
+    openBucket,
+    frames.length,
+    filmIndex,
+    onCloseBucket,
+    onSelectFrame,
+    onOpenBucket,
+    prevGroup,
+    nextGroup,
+  ]);
 
   if (loading) {
     return (
@@ -1028,7 +1098,11 @@ function ScreenshotMode({
               {group?.deviceLabel ? ` · ${group.deviceLabel}` : ""}
             </h2>
             <p className="text-xs text-muted">
-              {frames.length} frame{frames.length === 1 ? "" : "s"} · ← → to move
+              {frames.length} frame{frames.length === 1 ? "" : "s"}
+              {bucketIndex >= 0
+                ? ` · batch ${bucketIndex + 1} of ${flatGroups.length}`
+                : ""}
+              {" · ← → frames, then the next batch"}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
@@ -1111,6 +1185,24 @@ function ScreenshotMode({
             </button>
             <button
               type="button"
+              disabled={!prevGroup}
+              onClick={() => prevGroup && onOpenBucket(prevGroup.key, "end")}
+              className="rounded-md border border-border px-2.5 py-1.5 text-sm disabled:opacity-40"
+              title={prevGroup ? prevGroup.timeRange : "No previous batch"}
+            >
+              ‹ Prev batch
+            </button>
+            <button
+              type="button"
+              disabled={!nextGroup}
+              onClick={() => nextGroup && onOpenBucket(nextGroup.key, "start")}
+              className="rounded-md border border-border px-2.5 py-1.5 text-sm disabled:opacity-40"
+              title={nextGroup ? nextGroup.timeRange : "No next batch"}
+            >
+              Next batch ›
+            </button>
+            <button
+              type="button"
               className="rounded-md border border-border px-3 py-1.5 text-sm"
               onClick={onCloseBucket}
             >
@@ -1169,12 +1261,13 @@ function ScreenshotMode({
         </div>
 
         <div className="shrink-0 border-t border-border bg-surface px-3 py-2">
-          <div className="flex gap-2 overflow-x-auto pb-1">
+          <div ref={stripRef} className="flex gap-2 overflow-x-auto pb-1">
             {frames.map((shot, index) => {
               const active = index === filmIndex;
               return (
                 <div
                   key={shot.id}
+                  data-active={active ? "true" : "false"}
                   className={`relative h-16 w-28 shrink-0 overflow-hidden rounded border ${
                     active
                       ? "border-accent ring-1 ring-accent"
@@ -1226,7 +1319,7 @@ function ScreenshotMode({
 
   return (
     <div className="flex h-full min-h-0 flex-col overflow-hidden rounded-lg border border-border bg-surface">
-      <div className="min-h-0 flex-1 overflow-y-auto p-3">
+      <div ref={listRef} className="min-h-0 flex-1 overflow-y-auto p-3">
         <div className="flex flex-col gap-5">
           {hourSections.map((section) => (
             <section key={section.key}>
@@ -1293,7 +1386,8 @@ function ScreenshotMode({
                   <button
                     key={group.key}
                     type="button"
-                    onClick={() => onOpenBucket(group.key)}
+                    data-bucket={group.key}
+                    onClick={() => openGroup(group.key)}
                     className="overflow-hidden rounded-lg border border-border bg-surface text-left transition hover:border-accent"
                   >
                     <div className="relative aspect-[16/9] max-h-28 bg-muted-bg sm:max-h-32">
