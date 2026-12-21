@@ -738,9 +738,9 @@ function groupShotsByBucket(
   }
   return [...map.entries()]
     .sort((a, b) => {
-      const aTime = a[1][0]?.captured_at ?? "";
-      const bTime = b[1][0]?.captured_at ?? "";
-      return aTime < bTime ? 1 : -1;
+      const aTime = a[0].slice(a[0].indexOf("|") + 1);
+      const bTime = b[0].slice(b[0].indexOf("|") + 1);
+      return aTime < bTime ? -1 : aTime > bTime ? 1 : 0;
     })
     .map(([key, shots]) => {
       const ordered = [...shots].sort((a, b) =>
@@ -788,7 +788,7 @@ function groupBucketsByHour(groups: BucketGroup[]): HourSection[] {
     else map.set(key, [group]);
   }
   return [...map.entries()]
-    .sort((a, b) => (a[0] < b[0] ? 1 : -1))
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     .map(([key, sectionGroups]) => {
       const hourDate = new Date(key);
       const frameCount = sectionGroups.reduce((n, g) => n + g.shots.length, 0);
@@ -832,7 +832,7 @@ function groupVideoCardsByHour(
     else map.set(key, [card]);
   }
   return [...map.entries()]
-    .sort((a, b) => (a[0] < b[0] ? 1 : -1))
+    .sort((a, b) => (a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : 0))
     .map(([key, sectionCards]) => {
       const hourDate = new Date(key);
       return {
